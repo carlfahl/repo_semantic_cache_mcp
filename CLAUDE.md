@@ -1,0 +1,40 @@
+## Local Semantic Cache (`repo-semantic-cache`)
+
+The semantic cache provides previously verified knowledge. Cache hits are retrieval candidates, not proof of current correctness.
+
+### When to Query (`query_semantic_cache`)
+Query before extensive exploration when investigating:
+- Repository architecture and module boundaries (`category: "architecture"`).
+- Build and test workflows (`category: "workflow"`).
+- External API contracts and integration patterns (`category: "api-docs"`, always include a versioned `source_tag` such as `"stripe:2026-02"`).
+- Previously diagnosed compiler and integration errors (`category: "error"`).
+
+Do not use cached knowledge as a substitute for inspecting current source when correctness depends on:
+- Implementation details or transitive dependencies.
+- Authentication, authorization, payments, or database schemas/migrations.
+- Runtime configuration, environment variables, or feature flags.
+- Branch-specific behavior or uncommitted working-tree changes.
+
+Treat semantic matches more cautiously than exact matches—a high similarity score does not establish that two questions have equivalent answers.
+
+### When to Store (`store_semantic_cache`)
+Only store concise, reusable knowledge that has been explicitly verified.
+
+- **Classify `evidence_type` accurately:**
+  - `"source_verified"`: Directly inspected implementation files.
+  - `"documentation_verified"`: Verified external API/SDK documentation.
+  - `"test_verified"`: Demonstrated by passing tests or reproducible diagnostics.
+- **Choose `validity_scope` intentionally:**
+  - `"repository"`: Stable architecture, shared utilities, and build/test workflows whose cited files match across branches.
+  - `"branch"`: Feature-branch designs, refactors, or branch-specific behavior that would mislead work on `main` or other branches.
+  - `"worktree"`: In-progress local setups or worktree-specific state.
+  - `"external"`: Third-party API/SDK contracts (requires a versioned `source_tag` and appropriate `ttl_seconds`).
+- **Cite dependencies completely:** Pass all relevant source, config, schema, and implementation files in `cited_files` (repo-relative paths). Do not assume cited files cover the entire transitive dependency graph.
+- **Never store:** Speculative conclusions, unverified assumptions, raw file dumps, in-progress patches, or temporary IDs/credentials/tokens.
+
+### When a Cache Hit Is Returned
+1. Check its `category`, `evidence_type`, `validity_scope`, and `source_tag` compatibility.
+2. Check whether the current question introduces additional constraints or qualifiers.
+3. Inspect current source files when implementation or behavioral correctness matters.
+4. Immediately call `invalidate_cache` if current code, tests, or compiler output contradict the cached entry.
+5. Never allow a semantic cache hit alone to authorize a multi-file implementation change.

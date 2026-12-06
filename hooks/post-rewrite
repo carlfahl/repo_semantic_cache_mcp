@@ -1,0 +1,27 @@
+#!/usr/bin/env zsh
+set -euo pipefail
+
+main() {
+  local git_common_dir hook_dir
+  git_common_dir="${$(git rev-parse --git-common-dir):A}"
+  hook_dir="$git_common_dir/hooks"
+
+  local -a changed_files=()
+  local old_sha new_sha _ file
+
+  while read -r old_sha new_sha _; do
+    if [[ -n "$old_sha" && -n "$new_sha" ]]; then
+      while IFS= read -r -d '' file; do
+        [[ -n "$file" ]] && changed_files+=("$file")
+      done < <(git diff --name-only -z "$old_sha" "$new_sha" 2>/dev/null || true)
+    fi
+  done
+
+  changed_files=(${(u)changed_files})
+
+  if (( ${#changed_files} > 0 )); then
+    printf '%s\0' "${changed_files[@]}" | "$hook_dir/invalidate-semantic-cache.zsh" --stdin
+  fi
+}
+
+main "$@"

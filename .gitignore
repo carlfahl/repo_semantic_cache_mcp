@@ -1,0 +1,15 @@
+# Installed dependencies and generated build output
+node_modules/
+dist/
+
+# Local runtime state and caches
+.omx/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
+# Local environment and OS files
+.env
+.env.*
+!.env.example
+.DS_Store
