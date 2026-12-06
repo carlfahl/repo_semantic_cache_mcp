@@ -29,9 +29,12 @@
   - Keep `query_semantic_cache` strictly **read-only**—eliminate per-hit `hit_count` and `last_used_at` updates during queries to remove reader-writer contention.
   - Wrap all mutations (`store_semantic_cache`, `invalidate_cache`, `cache_maintenance`, and hook deletions) in `BEGIN IMMEDIATE` transactions with exponential backoff and random jitter on `SQLITE_BUSY` / `SQLITE_LOCKED`.
 
-### Decision: Logical Idempotency via Generated Unique Keys
+### Decision: Versioned Schema and Logical Idempotency
 - **Context:** Re-storing the same verified answer shouldn't create duplicate rows or nondeterministic exact-match lookups.
-- **Decision:** Enforce a `UNIQUE` index over `(prompt_hash, category, source_key, validity_scope, git_branch, worktree_git_dir)`—where `source_key` is a `GENERATED ALWAYS AS (COALESCE(source_tag, '')) STORED` column—and upsert via `ON CONFLICT DO UPDATE`. Order exact lookups deterministically (`ORDER BY created_at DESC, id ASC`).
+- **Decision:** Track schema version `1` in `PRAGMA user_version`, centrally defined by the application. Startup takes `BEGIN IMMEDIATE`, applies ascending migrations transactionally, and rejects databases with a newer version. SQLite `busy_timeout=5000` and bounded busy retries serialize simultaneous MCP/hook initialization. `journal_mode=WAL` is set only when needed.
+- **Decision:** Enforce uniqueness over `(prompt_hash, category, source_key, validity_scope, git_branch, worktree_git_dir)`. `source_key` is a stored generated column using `COALESCE(source_tag, '')` (minimum SQLite 3.31.0). All identity columns are non-null. Repository and external scopes normalize both Git fields to `''`; branch normalizes worktree to `''`; worktree requires both values. Database CHECK constraints reject invalid combinations. Scope remains part of identity, keeping external entries distinct from repository entries.
+- **Migration:** Version 1 rebuilds the legacy tables in one transaction, preserving content, provenance fields, timestamps, embeddings, and winning-row dependencies. Duplicate keys are consolidated by newest `updated_at`, then lowest `id`; differing answers are reported to stderr. Unsupported or malformed schemas fail with an actionable error and the transaction rolls back. Existing database files are restricted to owner read/write permissions where supported.
+- **Upsert:** Store operations use the unique key as the `ON CONFLICT` target, preserve the original `created_at`, and replace `updated_at` on successful update. Exact retrieval remains deterministic.
 
 ### Decision: `Float32` BLOBs with Model & Dimension Metadata
 - **Context:** Storing embeddings as JSON arrays wastes disk space, slows parsing, and risks cross-model vector comparison if the local Ollama model changes.

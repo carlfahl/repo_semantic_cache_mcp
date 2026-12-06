@@ -1,5 +1,7 @@
 ## Local Semantic Cache (`repo-semantic-cache`)
 
+The SQLite database uses schema version 1. Keep `node:sqlite` on Node.js >=22.18 (SQLite >=3.31 for generated columns). Application startup applies transactional migrations and rejects newer database versions; do not reset or manually recreate an existing cache database.
+
 The semantic cache provides previously verified knowledge. Cache hits are retrieval candidates, not proof of current correctness.
 
 ### When to Query (`query_semantic_cache`)

@@ -149,6 +149,76 @@ describe("repo-semantic-cache adversarial suite (Option 1)", () => {
     fs.rmSync(tmpBase, { recursive: true, force: true });
   });
 
+  it("migrates the production schema, normalizes scope keys, and consolidates duplicates", async () => {
+    const migrationPath = path.join(tmpBase, "legacy-cache.sqlite");
+    const legacy = new DatabaseSync(migrationPath);
+    legacy.exec(`
+      CREATE TABLE cache_entries (
+        id TEXT PRIMARY KEY, prompt_hash TEXT NOT NULL, prompt_text TEXT NOT NULL,
+        answer_text TEXT NOT NULL, category TEXT NOT NULL, evidence_type TEXT NOT NULL,
+        source_tag TEXT, source_key TEXT GENERATED ALWAYS AS (COALESCE(source_tag,'')) STORED,
+        validity_scope TEXT NOT NULL, git_branch TEXT, worktree_git_dir TEXT,
+        embedding_blob BLOB NOT NULL, embedding_model TEXT NOT NULL,
+        embedding_dimensions INTEGER NOT NULL, created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL, expires_at INTEGER
+      );
+      CREATE UNIQUE INDEX idx_cache_entries_logical_unique ON cache_entries(
+        prompt_hash,category,source_key,validity_scope,git_branch,worktree_git_dir
+      );
+      CREATE TABLE entry_file_deps (
+        entry_id TEXT NOT NULL REFERENCES cache_entries(id) ON DELETE CASCADE,
+        file_path TEXT NOT NULL, sha256 TEXT NOT NULL, PRIMARY KEY(entry_id,file_path)
+      );
+      INSERT INTO cache_entries (
+        id,prompt_hash,prompt_text,answer_text,category,evidence_type,source_tag,validity_scope,
+        git_branch,worktree_git_dir,embedding_blob,embedding_model,embedding_dimensions,created_at,updated_at,expires_at
+      ) VALUES
+        ('old','hash','prompt','older answer','architecture','source_verified',NULL,
+         'repository',NULL,NULL,X'010203','test-model',1,10,20,NULL),
+        ('winner','hash','prompt','newest answer','architecture','source_verified',NULL,
+         'repository',NULL,NULL,X'040506','test-model',1,11,30,NULL);
+      INSERT INTO entry_file_deps VALUES('old','old.ts','old-hash');
+      INSERT INTO entry_file_deps VALUES('winner','winner.ts','winner-hash');
+    `);
+    legacy.close();
+
+    execFileSync(process.execPath, [path.resolve("dist/index.js"), "--invalidate-files-stdin"], {
+      cwd: mainRepo,
+      env: {
+        ...process.env,
+        REPO_ROOT: mainRepo,
+        CACHE_DB_PATH: migrationPath,
+        EMBEDDING_URL: ollama.url,
+      },
+      input: "",
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    const migrated = new DatabaseSync(migrationPath);
+    try {
+      const rows = migrated.prepare("SELECT id,answer_text,created_at,updated_at,git_branch,worktree_git_dir,embedding_blob FROM cache_entries").all() as Array<Record<string, unknown>>;
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].id, "winner");
+      assert.equal(rows[0].answer_text, "newest answer");
+      assert.equal(rows[0].created_at, 11);
+      assert.equal(rows[0].updated_at, 30);
+      assert.equal(rows[0].git_branch, "");
+      assert.equal(rows[0].worktree_git_dir, "");
+      assert.deepEqual(Array.from(rows[0].embedding_blob as Uint8Array), [4, 5, 6]);
+      const preservedDeps = migrated.prepare("SELECT file_path,sha256 FROM entry_file_deps").all() as Array<{file_path:string;sha256:string}>;
+      assert.deepEqual(preservedDeps.map((dep) => [dep.file_path, dep.sha256]), [
+        ["winner.ts", "winner-hash"],
+      ]);
+      assert.equal((migrated.prepare("PRAGMA user_version").get() as {user_version:number}).user_version, 1);
+      assert.throws(() => migrated.prepare(`INSERT INTO cache_entries (
+        id,prompt_hash,prompt_text,answer_text,category,evidence_type,validity_scope,git_branch,worktree_git_dir,
+        embedding_blob,embedding_model,embedding_dimensions,created_at,updated_at
+      ) VALUES ('bad','bad','p','a','error','source_verified','branch','','',X'00','m',1,1,1)`).run(), /CHECK constraint failed/);
+    } finally {
+      migrated.close();
+    }
+  });
+
   it("misses when a cited file is deleted", async () => {
     const env = {
       REPO_ROOT: mainRepo,
@@ -192,6 +262,52 @@ describe("repo-semantic-cache adversarial suite (Option 1)", () => {
         })
       );
       assert.equal(miss.hit, false);
+    });
+  });
+
+  it("upserts the same logical entry while preserving creation time", async () => {
+    const upsertPath = path.join(tmpBase, "upsert-cache.sqlite");
+    const env = {
+      REPO_ROOT: mainRepo,
+      CACHE_DB_PATH: upsertPath,
+      EMBEDDING_URL: ollama.url,
+    };
+    await withMcpClient(mainRepo, env, async (client) => {
+      const args = {
+        question: "Does the repeated cache store update the same row?",
+        category: "workflow",
+        evidence_type: "source_verified",
+        validity_scope: "repository",
+        cited_files: ["README.md"],
+      };
+      await client.callTool({
+        name: "store_semantic_cache",
+        arguments: { ...args, answer: "First verified answer." },
+      });
+      const firstDb = new DatabaseSync(upsertPath, { readOnly: true });
+      const first = firstDb.prepare("SELECT id,created_at,updated_at FROM cache_entries").get() as {
+        id: string; created_at: number; updated_at: number;
+      };
+      firstDb.close();
+
+      await new Promise((resolve) => setTimeout(resolve, 1100));
+      await client.callTool({
+        name: "store_semantic_cache",
+        arguments: { ...args, answer: "Replacement verified answer." },
+      });
+      const db = new DatabaseSync(upsertPath, { readOnly: true });
+      try {
+        const rows = db.prepare("SELECT id,answer_text,created_at,updated_at FROM cache_entries").all() as Array<{
+          id: string; answer_text: string; created_at: number; updated_at: number;
+        }>;
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].id, first.id);
+        assert.equal(rows[0].answer_text, "Replacement verified answer.");
+        assert.equal(rows[0].created_at, first.created_at);
+        assert.ok(rows[0].updated_at > first.updated_at);
+      } finally {
+        db.close();
+      }
     });
   });
 
