@@ -1,7 +1,7 @@
 # Architectural Decision Record: `repo-semantic-cache-mcp`
 
 **Status:** Implemented (v0.6.0 Baseline)  
-**Target Environment:** Claude Code (Claude Opus) on macOS (ARM64 / Zsh), Node.js ESM (`>=22.5.0`), `node:sqlite`, Ollama (`nomic-embed-text`)  
+**Target Environment:** Claude Code (Claude Opus) on macOS (ARM64 / Zsh), Node.js ESM (`>=22.18.0`), `node:sqlite`, Ollama (`nomic-embed-text`)  
 **Scope:** Local, multi-worktree Git repositories  
 
 ---
@@ -26,14 +26,14 @@
 - **Decision:**
   - Set `PRAGMA busy_timeout = 5000;` **first** on connection open, before any potentially contentious pragmas.
   - Query `PRAGMA journal_mode;` and only issue `PRAGMA journal_mode = WAL;` if not already in WAL mode, avoiding unnecessary write locks on every process startup.
-  - Keep `query_semantic_cache` strictly **read-only**—eliminate per-hit `hit_count` and `last_used_at` updates during queries to remove reader-writer contention.
+  - Keep `query_semantic_cache` free of entry-content mutations—no `hit_count` or answer rewrites during queries. Hits refresh `last_accessed_at` (second granularity, failure-tolerant) to drive LRU eviction, and every read outcome increments the `cache_statistics` counters; both are small `BEGIN IMMEDIATE` writes isolated from the read path.
   - Wrap all mutations (`store_semantic_cache`, `invalidate_cache`, `cache_maintenance`, and hook deletions) in `BEGIN IMMEDIATE` transactions with exponential backoff and random jitter on `SQLITE_BUSY` / `SQLITE_LOCKED`.
 
 ### Decision: Versioned Schema and Logical Idempotency
 - **Context:** Re-storing the same verified answer shouldn't create duplicate rows or nondeterministic exact-match lookups.
-- **Decision:** Track schema version `1` in `PRAGMA user_version`, centrally defined by the application. Startup takes `BEGIN IMMEDIATE`, applies ascending migrations transactionally, and rejects databases with a newer version. SQLite `busy_timeout=5000` and bounded busy retries serialize simultaneous MCP/hook initialization. `journal_mode=WAL` is set only when needed.
+- **Decision:** Track schema version `2` in `PRAGMA user_version`, centrally defined by the application. Startup takes `BEGIN IMMEDIATE`, applies ascending migrations transactionally, and rejects databases with a newer version. SQLite `busy_timeout=5000` and bounded busy retries serialize simultaneous MCP/hook initialization. `journal_mode=WAL` is set only when needed. Schema v2 adds `cache_statistics` (cumulative read/write/hit counters) and `cache_feedback` (false-positive reports) alongside the v1 entry/dependency tables.
 - **Decision:** Enforce uniqueness over `(prompt_hash, category, source_key, validity_scope, git_branch, worktree_git_dir)`. `source_key` is a stored generated column using `COALESCE(source_tag, '')` (minimum SQLite 3.31.0). All identity columns are non-null. Repository and external scopes normalize both Git fields to `''`; branch normalizes worktree to `''`; worktree requires both values. Database CHECK constraints reject invalid combinations. Scope remains part of identity, keeping external entries distinct from repository entries.
-- **Migration:** Version 1 rebuilds the legacy tables in one transaction, preserving content, provenance fields, timestamps, embeddings, and winning-row dependencies. Duplicate keys are consolidated by newest `updated_at`, then lowest `id`; differing answers are reported to stderr. Unsupported or malformed schemas fail with an actionable error and the transaction rolls back. Existing database files are restricted to owner read/write permissions where supported.
+- **Migration:** Version 1 rebuilds the legacy tables in one transaction, preserving content, provenance fields, timestamps, embeddings, and winning-row dependencies; version 2 then adds the statistics and feedback tables in the same transactional migration chain. Duplicate keys are consolidated by newest `updated_at`, then lowest `id`; differing answers are reported to stderr. Unsupported or malformed schemas fail with an actionable error and the transaction rolls back. Existing database files are restricted to owner read/write permissions where supported.
 - **Upsert:** Store operations use the unique key as the `ON CONFLICT` target, preserve the original `created_at`, and replace `updated_at` on successful update. Exact retrieval remains deterministic.
 
 ### Decision: `Float32` BLOBs with Model & Dimension Metadata
@@ -80,8 +80,8 @@
 ### Decision: Pre-Return Freshness Revalidation & Snapshot Recheck
 - **Context:** Async file hashing and embedding requests introduce Time-of-Check to Time-of-Use (TOCTOU) windows.
 - **Decision:**
-  - **On Query:** Immediately before returning a hit, re-query SQLite to confirm the row still exists, has not passed `expires_at`, matches the current worktree/branch scope, and passes live SHA-256 verification on all `cited_files`.
-  - **On Store:** Re-hash `cited_files` inside the `BEGIN IMMEDIATE` write transaction right before committing and abort on snapshot drift.
+  - **On Query:** Read the candidate row and its `entry_file_deps` inside a single `BEGIN DEFERRED` snapshot, then confirm the row still exists, has not passed `expires_at`, matches the current worktree/branch scope, and passes live SHA-256 verification on all `cited_files` before returning.
+  - **On Store:** Hash `cited_files` (with `realpath` canonicalization, regular-file and size checks) *before* `BEGIN IMMEDIATE` to keep disk I/O outside the write lock, then revalidate file stat identity inside the transaction and abort on snapshot drift.
 
 ---
 
@@ -93,12 +93,13 @@
   - Rely on **live whole-file SHA-256 + TTL revalidation** at query time for correctness.
   - Use hardened Zsh hooks (`post-checkout`, `post-merge`, `post-rewrite` calling `invalidate-semantic-cache.zsh`) strictly for **opportunistic cleanup**:
     - Wrap all Zsh scripts in `main()` functions (avoiding top-level `local` errors under `set -euo pipefail`).
-    - Read NUL-delimited paths (`git diff --name-only -z`) to safely handle spaces and special characters.
+    - Read NUL-delimited paths (`git diff --name-only -z`, plus a `--invalidate-files-stdin` CLI mode) to safely handle spaces, special characters, and large diffs without hitting `ARG_MAX`.
+    - Scope hook-driven and `cache_maintenance` stale-file invalidation to entries compatible with the invoking worktree/branch (`isScopeCompatible`), so automation in one worktree never deletes `branch`/`worktree` entries owned by sibling worktrees.
     - Log hook failures with UTC timestamps to `stderr` rather than silently swallowing errors.
   - Defer symbol-level AST hashing or Graphify reverse-caller expansion unless real-world usage demonstrates high miss churn on large files.
 
 ### Decision: Explicit `cache_maintenance` Lifecycle Tool
-- **Decision:** Provide a dedicated `cache_maintenance` MCP tool to sweep expired TTL entries, prune rows whose cited files were deleted or modified offline, enforce a bounded entry budget (`MAX_CACHE_ENTRIES`, evicting oldest `updated_at` first), and run `PRAGMA wal_checkpoint(TRUNCATE)`.
+- **Decision:** Provide a dedicated `cache_maintenance` MCP tool to sweep expired TTL entries, prune rows whose cited files were deleted or modified offline, enforce a bounded entry budget (`MAX_CACHE_ENTRIES`, evicting least-recently-accessed entries first via `last_accessed_at` with `updated_at` fallback), and run `PRAGMA wal_checkpoint(TRUNCATE)` while reporting `busy` status and DB/WAL byte sizes.
 
 ---
 

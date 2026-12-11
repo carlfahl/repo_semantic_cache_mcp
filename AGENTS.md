@@ -32,3 +32,7 @@ Use `cache_maintenance` to clean stale entries or check cache health. It always 
 - Set `prune_stale_files: false` to skip cited-file checks.
 - Set `max_entries` to override the entry limit for that run (minimum 10); eviction starts with the least recently accessed entries, then older updates.
 - Set `checkpoint_wal: false` to skip the WAL checkpoint.
+
+## Feedback and Statistics
+
+When a semantic result is irrelevant or incorrect, call `report_cache_false_positive` with its returned `entry_id` and a brief reason so cache quality can be measured. Use `cache_statistics` to inspect cumulative reads, exact and semantic hits, misses, inserted and updated entries, false-positive reports, and hit rate; counters persist in the shared SQLite cache across server restarts.

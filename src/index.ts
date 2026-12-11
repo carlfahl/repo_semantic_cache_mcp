@@ -752,14 +752,7 @@ function queryEntryIdsByFilePaths(
         worktree_git_dir: string;
       }>;
       for (const r of rows) {
-        const ownsEntry =
-          (r.validity_scope === "worktree" &&
-            r.worktree_git_dir === scopeGit.worktreeGitDir) ||
-          (r.validity_scope === "branch" &&
-            r.git_branch === scopeGit.branchLabel) ||
-          r.validity_scope === "repository" ||
-          r.validity_scope === "external";
-        if (ownsEntry) {
+        if (isScopeCompatible(r, scopeGit)) {
           ids.add(r.entry_id);
         }
       }
