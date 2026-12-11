@@ -1,6 +1,6 @@
 ## Local Semantic Cache (`repo-semantic-cache`)
 
-The SQLite database uses schema version 1. Keep `node:sqlite` on Node.js >=22.18 (SQLite >=3.31 for generated columns). Application startup applies transactional migrations and rejects newer database versions; do not reset or manually recreate an existing cache database.
+The SQLite database uses schema version 2. Keep `node:sqlite` on Node.js >=22.18 (SQLite >=3.31 for generated columns). Application startup applies transactional migrations and rejects newer database versions; do not reset or manually recreate an existing cache database.
 
 The semantic cache provides previously verified knowledge. Cache hits are retrieval candidates, not proof of current correctness.
 
@@ -38,5 +38,17 @@ Only store concise, reusable knowledge that has been explicitly verified.
 1. Check its `category`, `evidence_type`, `validity_scope`, and `source_tag` compatibility.
 2. Check whether the current question introduces additional constraints or qualifiers.
 3. Inspect current source files when implementation or behavioral correctness matters.
-4. Immediately call `invalidate_cache` if current code, tests, or compiler output contradict the cached entry.
+4. If current code, tests, or compiler output contradict an entry, call `invalidate_cache` using a matching cited file path, `source_tag`, or `git_branch` when available. If none can identify it, do not rely on the entry; maintenance can prune expired entries and stale cited files.
 5. Never allow a semantic cache hit alone to authorize a multi-file implementation change.
+
+### Cache Maintenance (`cache_maintenance`)
+Run maintenance when cleaning stale entries or checking cache health. It always removes expired entries; by default it also removes entries whose cited files are missing or changed, enforces the configured `MAX_CACHE_ENTRIES` limit, checkpoints the WAL, and reports database statistics.
+
+- Use `prune_stale_files: false` to skip cited-file checks.
+- Set `max_entries` to change the entry limit for this run (minimum 10); excess entries are evicted oldest first.
+- Use `checkpoint_wal: false` to skip the WAL checkpoint.
+
+When a semantic result is irrelevant or incorrect, call `report_cache_false_positive` with its returned `entry_id` and a brief reason so cache quality can be measured.
+
+### Cache Statistics (`cache_statistics`)
+Use `cache_statistics` to inspect cumulative reads, exact and semantic hits, misses, inserted and updated entries, false-positive reports, and hit rate. Counters persist in the shared SQLite cache across server restarts.

@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const CURRENT_SCHEMA_VERSION = 1;
+const CURRENT_SCHEMA_VERSION = 2;
 
 function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -61,6 +61,7 @@ export async function initializeDatabase(dbPath: string): Promise<DatabaseSync> 
           );
         }
         if (version === 0) migrateToSchemaV1(db);
+        if (version < 2) migrateToSchemaV2(db);
         db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};`);
         db.exec("COMMIT;");
       } catch (err) {
@@ -81,6 +82,31 @@ export async function initializeDatabase(dbPath: string): Promise<DatabaseSync> 
     db.close();
     throw err;
   }
+}
+
+function migrateToSchemaV2(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE cache_statistics (
+      id INTEGER PRIMARY KEY CHECK(id = 1),
+      reads INTEGER NOT NULL DEFAULT 0,
+      exact_hits INTEGER NOT NULL DEFAULT 0,
+      semantic_hits INTEGER NOT NULL DEFAULT 0,
+      misses INTEGER NOT NULL DEFAULT 0,
+      read_errors INTEGER NOT NULL DEFAULT 0,
+      write_inserts INTEGER NOT NULL DEFAULT 0,
+      write_updates INTEGER NOT NULL DEFAULT 0,
+      false_positives INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT INTO cache_statistics(id) VALUES (1);
+    CREATE TABLE cache_feedback (
+      id TEXT PRIMARY KEY,
+      entry_id TEXT NOT NULL,
+      feedback_type TEXT NOT NULL CHECK(feedback_type = 'false_positive'),
+      reason TEXT,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX idx_cache_feedback_entry ON cache_feedback(entry_id);
+  `);
 }
 
 function migrateToSchemaV1(db: DatabaseSync): void {

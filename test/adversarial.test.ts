@@ -209,7 +209,7 @@ describe("repo-semantic-cache adversarial suite (Option 1)", () => {
       assert.deepEqual(preservedDeps.map((dep) => [dep.file_path, dep.sha256]), [
         ["winner.ts", "winner-hash"],
       ]);
-      assert.equal((migrated.prepare("PRAGMA user_version").get() as {user_version:number}).user_version, 1);
+      assert.equal((migrated.prepare("PRAGMA user_version").get() as {user_version:number}).user_version, 2);
       assert.throws(() => migrated.prepare(`INSERT INTO cache_entries (
         id,prompt_hash,prompt_text,answer_text,category,evidence_type,validity_scope,git_branch,worktree_git_dir,
         embedding_blob,embedding_model,embedding_dimensions,created_at,updated_at

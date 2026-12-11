@@ -174,6 +174,12 @@ async function runImmediateWrite<T>(fn: () => T, maxRetries = 5): Promise<T> {
   }, maxRetries);
 }
 
+async function recordRead(outcome: "exact_hits" | "semantic_hits" | "misses" | "read_errors"): Promise<void> {
+  await runImmediateWrite(() => {
+    db.prepare(`UPDATE cache_statistics SET reads = reads + 1, ${outcome} = ${outcome} + 1 WHERE id = 1`).run();
+  });
+}
+
 function nowEpoch(): number {
   return Math.floor(Date.now() / 1000);
 }
@@ -889,6 +895,7 @@ server.registerTool(
       if (check.valid && check.entry) {
         const entry = check.entry;
         await touchEntryAccess(entry.id, now, entry.last_accessed_at);
+        await recordRead("exact_hits");
         return {
           content: [
             {
@@ -917,6 +924,7 @@ server.registerTool(
     }
 
     if (!allow_semantic) {
+      await recordRead("misses");
       return {
         content: [{ type: "text", text: JSON.stringify({ hit: false }, null, 2) }],
       };
@@ -926,6 +934,7 @@ server.registerTool(
     try {
       queryVecArr = await embedText(normalized);
     } catch (err) {
+      await recordRead("read_errors");
       return {
         content: [
           {
@@ -1002,6 +1011,7 @@ server.registerTool(
       if (check.valid && check.entry) {
         const entry = check.entry;
         await touchEntryAccess(entry.id, now, entry.last_accessed_at);
+        await recordRead("semantic_hits");
         return {
           content: [
             {
@@ -1031,6 +1041,7 @@ server.registerTool(
       }
     }
 
+    await recordRead("misses");
     return {
       content: [
         {
@@ -1157,6 +1168,10 @@ server.registerTool(
         }
       }
 
+      const existing = db.prepare(
+        `SELECT id FROM cache_entries WHERE prompt_hash = ? AND category = ? AND source_key = ?
+         AND validity_scope = ? AND git_branch = ? AND worktree_git_dir = ?`
+      ).get(promptHash, category, normalizedTag ?? "", validity_scope, scopeBranch, scopeWorktree);
       db.prepare(
         `INSERT INTO cache_entries (
            id, prompt_hash, prompt_text, answer_text, category, evidence_type,
@@ -1201,6 +1216,7 @@ server.registerTool(
         now,
         expiresAt
       );
+      db.prepare(`UPDATE cache_statistics SET ${existing ? "write_updates" : "write_inserts"} = ${existing ? "write_updates" : "write_inserts"} + 1 WHERE id = 1`).run();
 
       const activeRow = db
         .prepare(
@@ -1260,6 +1276,50 @@ server.registerTool(
           ),
         },
       ],
+    };
+  }
+);
+
+server.registerTool(
+  "report_cache_false_positive",
+  {
+    title: "Report Cache False Positive",
+    description: "Record that a returned semantic cache entry was not relevant or correct for the query. Pass its entry_id from query_semantic_cache.",
+    inputSchema: z.object({
+      entry_id: z.string().uuid(),
+      reason: z.string().max(2000).optional(),
+    }),
+  },
+  async ({ entry_id, reason }) => {
+    await runImmediateWrite(() => {
+      db.prepare("INSERT INTO cache_feedback(id, entry_id, feedback_type, reason, created_at) VALUES (?, ?, 'false_positive', ?, ?)")
+        .run(crypto.randomUUID(), entry_id, reason?.trim() || null, nowEpoch());
+      db.prepare("UPDATE cache_statistics SET false_positives = false_positives + 1 WHERE id = 1").run();
+    });
+    return {
+      content: [{ type: "text", text: JSON.stringify({ recorded: true, entry_id, feedback_type: "false_positive" }, null, 2) }],
+    };
+  }
+);
+
+server.registerTool(
+  "cache_statistics",
+  {
+    title: "Cache Statistics",
+    description: "Read cumulative cache query, hit, miss, write, and false-positive counts.",
+    inputSchema: z.object({}),
+  },
+  async () => {
+    const stats = db.prepare("SELECT reads, exact_hits, semantic_hits, misses, read_errors, write_inserts, write_updates, false_positives FROM cache_statistics WHERE id = 1").get() as {
+      reads: number; exact_hits: number; semantic_hits: number; misses: number; read_errors: number;
+      write_inserts: number; write_updates: number; false_positives: number;
+    };
+    return {
+      content: [{ type: "text", text: JSON.stringify({
+        ...stats,
+        total_writes: stats.write_inserts + stats.write_updates,
+        hit_rate: stats.reads ? Number(((stats.exact_hits + stats.semantic_hits) / stats.reads).toFixed(4)) : 0,
+      }, null, 2) }],
     };
   }
 );

@@ -183,15 +183,15 @@ describe("SQLite schema and migrations", () => {
 
     const newerPath = path.join(tempDir, "newer.sqlite");
     const newer = new DatabaseSync(newerPath);
-    newer.exec("PRAGMA user_version = 2;");
+    newer.exec("PRAGMA user_version = 3;");
     newer.close();
     const rejected = spawnSync(process.execPath, [entrypoint, "--invalidate-files-stdin"], {
       cwd: process.cwd(), env: { ...process.env, CACHE_DB_PATH: newerPath }, input: "", encoding: "utf8",
     });
     assert.notEqual(rejected.status, 0);
-    assert.match(rejected.stderr, /schema version 2 is newer than supported version 1/);
+    assert.match(rejected.stderr, /schema version 3 is newer than supported version 2/);
     const unchanged = new DatabaseSync(newerPath);
-    assert.equal((unchanged.prepare("PRAGMA user_version").get() as {user_version:number}).user_version, 2);
+    assert.equal((unchanged.prepare("PRAGMA user_version").get() as {user_version:number}).user_version, 3);
     assert.equal((unchanged.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type='table'").get() as {count:number}).count, 0);
     unchanged.close();
   });
@@ -215,7 +215,7 @@ describe("SQLite schema and migrations", () => {
 
     const db = new DatabaseSync(dbPath);
     try {
-      assert.equal((db.prepare("PRAGMA user_version").get() as {user_version:number}).user_version, 1);
+      assert.equal((db.prepare("PRAGMA user_version").get() as {user_version:number}).user_version, 2);
       assert.equal((db.prepare("PRAGMA integrity_check").get() as {integrity_check:string}).integrity_check, "ok");
     } finally {
       db.close();
