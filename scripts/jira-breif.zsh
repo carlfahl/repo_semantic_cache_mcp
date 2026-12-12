@@ -166,7 +166,7 @@ main() {
     | ($f.priority.name // "Unspecified") as $prio
     | ($f.updated // "unknown") as $updated
     | (($f.labels // []) | join(", ")) as $labels
-    | (($f.description | clean_text) | if length > 3500 then .[0:3500] + "\n...[truncated]" else . end) as $desc
+    | ($f.description | clean_text) as $desc
     | (($f.comment.comments // $f.comments // []) | if $comment_limit > 0 then .[-$comment_limit:] else [] end) as $recent_comments
 
     | [
