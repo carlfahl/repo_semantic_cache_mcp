@@ -1101,4 +1101,113 @@ describe("repo-semantic-cache adversarial suite (Option 1)", () => {
       assert.equal(typeof maint.wal_bytes, "number");
     });
   });
+
+  it("returns a semantic hit for a guard-compatible paraphrase and rejects guard violations", async () => {
+    // Constant-vector embedder: every prompt maps to the same unit vector, so
+    // cosine similarity is 1.0 and only the compatibility guard decides hits.
+    const constVector = Array.from({ length: 8 }, (_, i) => (i === 0 ? 1 : 0));
+    const constServer = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ embeddings: [constVector] }));
+      });
+    });
+    await new Promise<void>((resolve) =>
+      constServer.listen(0, "127.0.0.1", () => resolve())
+    );
+    const constAddr = constServer.address();
+    const constUrl = `http://127.0.0.1:${
+      typeof constAddr === "object" && constAddr ? constAddr.port : 0
+    }/api/embed`;
+
+    const semDbPath = path.join(tmpBase, "semantic-hit-cache.sqlite");
+    const env = {
+      REPO_ROOT: mainRepo,
+      CACHE_DB_PATH: semDbPath,
+      EMBEDDING_URL: constUrl,
+    };
+
+    try {
+      await withMcpClient(mainRepo, env, async (client) => {
+        const stored = parseToolJson<{ stored: boolean }>(
+          await client.callTool({
+            name: "store_semantic_cache",
+            arguments: {
+              question:
+                "How does the cache_db_path setting affect the semantic cache lookup behavior?",
+              answer: "It relocates the SQLite database file.",
+              category: "workflow",
+              evidence_type: "source_verified",
+              validity_scope: "repository",
+              cited_files: ["README.md"],
+            },
+          })
+        );
+        assert.equal(stored.stored, true);
+
+        // Paraphrase: identical material-token set ({cache_db_path}), no
+        // polarity words, different prompt_hash -> must be a semantic hit.
+        const semHit = parseToolJson<{
+          hit: boolean;
+          match_type?: string;
+          similarity?: number;
+        }>(
+          await client.callTool({
+            name: "query_semantic_cache",
+            arguments: {
+              question:
+                "In what way does the cache_db_path setting change semantic cache lookup behavior?",
+              category: "workflow",
+            },
+          })
+        );
+        assert.equal(semHit.hit, true);
+        assert.equal(semHit.match_type, "semantic");
+        assert.ok(
+          typeof semHit.similarity === "number" && semHit.similarity >= 0.88,
+          `expected similarity >= 0.88, got ${semHit.similarity}`
+        );
+
+        // Material-token mutation: REDIS_URL replaces CACHE_DB_PATH -> guard rejects.
+        const tokenMiss = parseToolJson<{ hit: boolean }>(
+          await client.callTool({
+            name: "query_semantic_cache",
+            arguments: {
+              question:
+                "In what way does the redis_url setting change semantic cache lookup behavior?",
+              category: "workflow",
+            },
+          })
+        );
+        assert.equal(tokenMiss.hit, false);
+
+        // Negation added -> polarity guard rejects despite identical tokens.
+        const negMiss = parseToolJson<{ hit: boolean }>(
+          await client.callTool({
+            name: "query_semantic_cache",
+            arguments: {
+              question:
+                "Why doesn't the cache_db_path setting change semantic cache lookup behavior?",
+              category: "workflow",
+            },
+          })
+        );
+        assert.equal(negMiss.hit, false);
+
+        const stats = parseToolJson<{ semantic_hits: number }>(
+          await client.callTool({
+            name: "cache_statistics",
+            arguments: {},
+          })
+        );
+        assert.ok(stats.semantic_hits >= 1);
+      });
+    } finally {
+      await new Promise<void>((resolve) => constServer.close(() => resolve()));
+    }
+  });
 });
