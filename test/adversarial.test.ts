@@ -843,6 +843,140 @@ describe("repo-semantic-cache adversarial suite (Option 1)", () => {
     });
   });
 
+  it("promotes merged branch entries that still verify to repository scope", async () => {
+    const envFeature = {
+      REPO_ROOT: featureWorktree,
+      CACHE_DB_PATH: dbPath,
+      EMBEDDING_URL: ollama.url,
+    };
+    const envMain = {
+      REPO_ROOT: mainRepo,
+      CACHE_DB_PATH: dbPath,
+      EMBEDDING_URL: ollama.url,
+    };
+
+    await withMcpClient(featureWorktree, envFeature, async (client) => {
+      await client.callTool({
+        name: "store_semantic_cache",
+        arguments: {
+          question: "Promotion candidate citing stable README",
+          answer: "Stable across main and feature.",
+          category: "architecture",
+          evidence_type: "source_verified",
+          validity_scope: "branch",
+          cited_files: ["README.md"],
+        },
+      });
+      await client.callTool({
+        name: "store_semantic_cache",
+        arguments: {
+          question: "Promotion candidate citing feature-only file",
+          answer: "Only valid on the feature branch.",
+          category: "architecture",
+          evidence_type: "source_verified",
+          validity_scope: "branch",
+          cited_files: ["src/feature-only.ts"],
+        },
+      });
+    });
+
+    // Guard: promotion is refused while still on the source branch.
+    await withMcpClient(featureWorktree, envFeature, async (client) => {
+      const guarded = parseToolJson<{ ok: boolean; reason: string }>(
+        await client.callTool({
+          name: "promote_cache_entries",
+          arguments: { source_branch: "feature/test", dry_run: true },
+        })
+      );
+      assert.equal(guarded.ok, false);
+      assert.equal(guarded.reason, "source_branch_is_current_branch");
+    });
+
+    await withMcpClient(mainRepo, envMain, async (client) => {
+      const dry = parseToolJson<{
+        ok: boolean;
+        dry_run: boolean;
+        promotable_count: number;
+        promotable: Array<{ question: string }>;
+        skipped: Array<{ reason: string; question: string }>;
+      }>(
+        await client.callTool({
+          name: "promote_cache_entries",
+          arguments: { source_branch: "feature/test", dry_run: true },
+        })
+      );
+      assert.equal(dry.ok, true);
+      assert.equal(dry.dry_run, true);
+      assert.ok(dry.promotable_count >= 1);
+      assert.ok(
+        dry.promotable.some((p) => p.question.includes("stable README"))
+      );
+
+      const res = parseToolJson<{
+        ok: boolean;
+        promoted_count: number;
+        promoted: Array<{ question: string }>;
+        skipped: Array<{ reason: string; question: string }>;
+      }>(
+        await client.callTool({
+          name: "promote_cache_entries",
+          arguments: { source_branch: "feature/test" },
+        })
+      );
+      assert.equal(res.ok, true);
+      assert.ok(res.promoted_count >= 1);
+      assert.ok(
+        res.promoted.some((p) => p.question.includes("stable README"))
+      );
+      assert.ok(
+        res.skipped.some(
+          (s) =>
+            s.reason === "stale_files" &&
+            s.question.includes("feature-only file")
+        )
+      );
+
+      // The promoted entry is now visible from main as repository scope.
+      const hit = parseToolJson<{ hit: boolean; validity_scope: string }>(
+        await client.callTool({
+          name: "query_semantic_cache",
+          arguments: {
+            question: "Promotion candidate citing stable README",
+            category: "architecture",
+          },
+        })
+      );
+      assert.equal(hit.hit, true);
+      assert.equal(hit.validity_scope, "repository");
+
+      // The stale candidate was not promoted.
+      const miss = parseToolJson<{ hit: boolean }>(
+        await client.callTool({
+          name: "query_semantic_cache",
+          arguments: {
+            question: "Promotion candidate citing feature-only file",
+            category: "architecture",
+          },
+        })
+      );
+      assert.equal(miss.hit, false);
+    });
+
+    // The promoted source row is deleted; the stale source row remains.
+    const checkDb = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const remaining = checkDb
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM cache_entries
+           WHERE git_branch = 'feature/test' AND prompt_text LIKE 'Promotion candidate%'`
+        )
+        .get() as { cnt: number };
+      assert.equal(remaining.cnt, 1);
+    } finally {
+      checkDb.close();
+    }
+  });
+
   it("rejects invalid numeric env vars and enforces LRU budget eviction on store and maintenance", async () => {
     const entryJs = path.resolve("dist/index.js");
     for (const [k, v] of [

@@ -57,6 +57,7 @@
     - `"worktree"`: Local setup or worktree-specific state isolated to both `worktree_git_dir` and `git_branch`.
     - `"external"`: Third-party API/SDK contracts governed by versioned `source_tag` and TTL.
   - **Detached `HEAD` Handling:** Resolve `git rev-parse --abbrev-ref HEAD`; when `"HEAD"` is returned, bind to `detached:<short-sha>` rather than allowing all detached worktrees to collide under `"HEAD"`.
+  - **Promotion:** `branch`/`worktree` entries never auto-promote. The explicit `promote_cache_entries` tool re-verifies every `cited_files` SHA-256 against the *current* (post-merge) worktree and upserts survivors as `repository` scope, deleting the source rows. It refuses to run while still on the source branch, skips expired/uncited/stale entries, supports `dry_run`, and revalidates file stat identity inside the write transaction—mirroring store-time drift checks.
 
 ### Decision: Strict Namespace & Version Isolation
 - **Context:** Optional categories or unversioned API tags allow architecture queries to match API docs or stale SDK versions.

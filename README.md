@@ -45,6 +45,7 @@ Cache hits are retrieval candidates, not proof of correctness. See `CLAUDE.md` /
 - `query_semantic_cache` — exact-first, then embedding similarity with category/`source_tag` isolation, compatibility guards, and pre-return freshness revalidation.
 - `store_semantic_cache` — idempotent upsert keyed by `(prompt_hash, category, source_tag, validity_scope, git_branch, worktree_git_dir)` with `evidence_type`, `cited_files` hashes, and optional `ttl_seconds`.
 - `invalidate_cache` — delete entries by `file_paths`, `source_tag`, `git_branch`, or `expired_only`.
+- `promote_cache_entries` — after merging a branch, re-verify that branch's `branch`/`worktree` entries against the current worktree and re-scope the survivors to `repository` (`dry_run: true` to preview). Refuses to run while still on the source branch.
 - `cache_maintenance` — sweep expired entries, prune stale cited files (scoped to the invoking worktree/branch), enforce `MAX_CACHE_ENTRIES` via LRU eviction, checkpoint WAL, and report DB stats.
 - `cache_statistics` — cumulative reads, hits, misses, writes, false positives, and hit rate.
 - `report_cache_false_positive` — record that a returned entry was irrelevant or wrong.

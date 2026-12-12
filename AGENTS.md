@@ -25,6 +25,10 @@ Include all relevant source, configuration, schema, and implementation files in 
 
 Check the entry's category, evidence type, validity scope, and source tag, and whether the current question adds constraints. Inspect current source when implementation or behavioral correctness matters. If current code, tests, or compiler output contradict an entry, call `invalidate_cache` with a matching cited file path, `source_tag`, or `git_branch` when available. If none can identify the entry, do not rely on it; maintenance can prune expired entries and stale cited files. A semantic cache hit alone never authorizes a multi-file implementation change.
 
+## Promoting Merged Knowledge
+
+`branch` and `worktree` entries do not automatically become visible on the merge target. After merging a feature branch and checking out the target branch (e.g. `main`), call `promote_cache_entries` with `source_branch` set to the merged branch's local name. Only entries whose `cited_files` still hash-match the current worktree are re-scoped to `repository`; expired, uncited, and stale entries are skipped and reported. Use `dry_run: true` first to preview. Never promote while still on the source branch.
+
 ## Maintenance
 
 Use `cache_maintenance` to clean stale entries or check cache health. It always removes expired entries. By default, it also removes entries whose cited files are missing or changed, enforces the configured `MAX_CACHE_ENTRIES` limit, checkpoints the WAL, and reports database statistics.

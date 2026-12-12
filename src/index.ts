@@ -1377,6 +1377,266 @@ server.registerTool(
   }
 );
 
+function truncateQuestion(text: string): string {
+  return text.length > 160 ? `${text.slice(0, 157)}...` : text;
+}
+
+server.registerTool(
+  "promote_cache_entries",
+  {
+    title: "Promote Cache Entries",
+    description:
+      "Promote branch/worktree-scoped entries for a merged branch to repository scope. Run from the merge target branch after merging; only entries whose cited files still verify against the current worktree are promoted.",
+    inputSchema: z.object({
+      source_branch: z.string().min(1).max(200),
+      dry_run: z.boolean().optional().default(false),
+    }),
+  },
+  async ({ source_branch, dry_run }) => {
+    const git = resolveGitContext(REPO_ROOT);
+    const sourceBranch = source_branch.trim();
+    const now = nowEpoch();
+
+    if (git.branchLabel === sourceBranch) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                ok: false,
+                reason: "source_branch_is_current_branch",
+                source_branch: sourceBranch,
+                current_branch: git.branchLabel,
+                hint: "Check out the merge target branch before promoting.",
+              },
+              null,
+              2
+            ),
+          },
+        ],
+      };
+    }
+
+    const candidates = db
+      .prepare(
+        `SELECT id, prompt_hash, prompt_text, answer_text, category, evidence_type, source_tag,
+                validity_scope, git_branch, worktree_git_dir, embedding_blob, embedding_model,
+                embedding_dimensions, last_accessed_at, expires_at
+         FROM cache_entries
+         WHERE validity_scope IN ('branch','worktree') AND git_branch = ?`
+      )
+      .all(sourceBranch) as unknown as CacheRow[];
+
+    const skipped: Array<{ entry_id: string; reason: string; question: string }> = [];
+    const promotable: Array<{
+      row: CacheRow;
+      deps: Array<{ file_path: string; snapshot: FileSnapshot }>;
+    }> = [];
+
+    for (const row of candidates) {
+      const question = truncateQuestion(row.prompt_text);
+      if (row.expires_at !== null && now >= row.expires_at) {
+        skipped.push({ entry_id: row.id, reason: "expired", question });
+        continue;
+      }
+
+      const depRows = runReadSnapshot(
+        () =>
+          db
+            .prepare(`SELECT file_path, sha256 FROM entry_file_deps WHERE entry_id = ?`)
+            .all(row.id) as Array<{ file_path: string; sha256: string }>
+      );
+      if (depRows.length === 0) {
+        skipped.push({ entry_id: row.id, reason: "no_cited_files", question });
+        continue;
+      }
+
+      const deps: Array<{ file_path: string; snapshot: FileSnapshot }> = [];
+      let stale = false;
+      for (const dep of depRows) {
+        const snap = await computeFileSnapshot(dep.file_path);
+        if (!snap || snap.sha256 !== dep.sha256) {
+          stale = true;
+          break;
+        }
+        deps.push({ file_path: dep.file_path, snapshot: snap });
+      }
+      if (stale) {
+        skipped.push({ entry_id: row.id, reason: "stale_files", question });
+        continue;
+      }
+      promotable.push({ row, deps });
+    }
+
+    if (dry_run) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                ok: true,
+                dry_run: true,
+                source_branch: sourceBranch,
+                current_branch: git.branchLabel,
+                promotable_count: promotable.length,
+                skipped_count: skipped.length,
+                promotable: promotable.map((p) => ({
+                  entry_id: p.row.id,
+                  scope: p.row.validity_scope,
+                  question: truncateQuestion(p.row.prompt_text),
+                })),
+                skipped,
+              },
+              null,
+              2
+            ),
+          },
+        ],
+      };
+    }
+
+    const promoted: Array<{
+      entry_id: string;
+      source_entry_id: string;
+      question: string;
+    }> = [];
+    const driftSkipped: Array<{ entry_id: string; reason: string; question: string }> = [];
+
+    await runImmediateWrite(() => {
+      const findExisting = db.prepare(
+        `SELECT id FROM cache_entries
+         WHERE prompt_hash = ? AND category = ? AND source_key = ?
+           AND validity_scope = 'repository' AND git_branch = '' AND worktree_git_dir = ''`
+      );
+      const upsert = db.prepare(
+        `INSERT INTO cache_entries (
+           id, prompt_hash, prompt_text, answer_text, category, evidence_type,
+           source_tag, validity_scope, git_branch, worktree_git_dir,
+           embedding_blob, embedding_model, embedding_dimensions,
+           created_at, updated_at, last_accessed_at, expires_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'repository', '', '', ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(
+           prompt_hash, category, source_key, validity_scope, git_branch, worktree_git_dir
+         ) DO UPDATE SET
+           prompt_text = excluded.prompt_text,
+           answer_text = excluded.answer_text,
+           evidence_type = excluded.evidence_type,
+           embedding_blob = excluded.embedding_blob,
+           embedding_model = excluded.embedding_model,
+           embedding_dimensions = excluded.embedding_dimensions,
+           updated_at = excluded.updated_at,
+           last_accessed_at = excluded.last_accessed_at,
+           expires_at = excluded.expires_at`
+      );
+      const delDeps = db.prepare(`DELETE FROM entry_file_deps WHERE entry_id = ?`);
+      const insDep = db.prepare(
+        `INSERT INTO entry_file_deps (entry_id, file_path, sha256) VALUES (?, ?, ?)`
+      );
+      const delEntry = db.prepare(`DELETE FROM cache_entries WHERE id = ?`);
+      const bumpInsert = db.prepare(
+        `UPDATE cache_statistics SET write_inserts = write_inserts + 1 WHERE id = 1`
+      );
+      const bumpUpdate = db.prepare(
+        `UPDATE cache_statistics SET write_updates = write_updates + 1 WHERE id = 1`
+      );
+
+      for (const item of promotable) {
+        const question = truncateQuestion(item.row.prompt_text);
+        let drift = false;
+        for (const dep of item.deps) {
+          const verified = resolveVerifiedRegularFileSync(dep.file_path);
+          if (
+            !verified ||
+            verified.size !== dep.snapshot.size ||
+            verified.mtimeMs !== dep.snapshot.mtimeMs ||
+            verified.ctimeMs !== dep.snapshot.ctimeMs
+          ) {
+            drift = true;
+            break;
+          }
+        }
+        if (drift) {
+          driftSkipped.push({ entry_id: item.row.id, reason: "snapshot_drift", question });
+          continue;
+        }
+
+        const existing = findExisting.get(
+          item.row.prompt_hash,
+          item.row.category,
+          item.row.source_tag ?? ""
+        ) as { id: string } | undefined;
+
+        upsert.run(
+          crypto.randomUUID(),
+          item.row.prompt_hash,
+          item.row.prompt_text,
+          item.row.answer_text,
+          item.row.category,
+          item.row.evidence_type,
+          item.row.source_tag,
+          item.row.embedding_blob,
+          item.row.embedding_model,
+          item.row.embedding_dimensions,
+          now,
+          now,
+          now,
+          item.row.expires_at
+        );
+        (existing ? bumpUpdate : bumpInsert).run();
+
+        const activeRow = db
+          .prepare(
+            `SELECT id FROM cache_entries
+             WHERE prompt_hash = ? AND category = ? AND source_key = ?
+               AND validity_scope = 'repository' AND git_branch = '' AND worktree_git_dir = ''`
+          )
+          .get(
+            item.row.prompt_hash,
+            item.row.category,
+            item.row.source_tag ?? ""
+          ) as { id: string };
+
+        delDeps.run(activeRow.id);
+        for (const dep of item.deps) {
+          insDep.run(activeRow.id, dep.file_path, dep.snapshot.sha256);
+        }
+
+        delEntry.run(item.row.id);
+        promoted.push({
+          entry_id: activeRow.id,
+          source_entry_id: item.row.id,
+          question,
+        });
+      }
+    });
+
+    const allSkipped = [...skipped, ...driftSkipped];
+    return {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify(
+            {
+              ok: true,
+              dry_run: false,
+              source_branch: sourceBranch,
+              current_branch: git.branchLabel,
+              promoted_count: promoted.length,
+              skipped_count: allSkipped.length,
+              promoted,
+              skipped: allSkipped,
+            },
+            null,
+            2
+          ),
+        },
+      ],
+    };
+  }
+);
+
 server.registerTool(
   "cache_maintenance",
   {
